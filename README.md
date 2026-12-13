@@ -90,6 +90,24 @@ Once installed, open any terminal inside any project folder on your machine and 
 doom
 ```
 
+To launch DOOM's local Web Dashboard (`http://127.0.0.1:8765`), enable voice replies, or run headless commands:
+
+```bash
+doom --web
+doom --voice
+doom --exec "!pytest -q" --yolo
+```
+
+### JARVIS Mode (Natural Language, Voice, Screen, Memory)
+
+Speak or type everyday requests without special syntax:
+- `"open youtube"`, `"search google for python asyncio"`, `"play synthwave on youtube"`
+- `"volume up"`, `"mute"`, `"pause music"`, `"next track"`
+- `"check battery"`, `"take a screenshot"`, `"what's on my screen"`
+- `"remember I prefer dark mode"`, `"my name is Tony"`, `"what do you remember"`
+- `"good morning"` / `/briefing`
+- Launch `/voice talk` for continuous `"Hey DOOM ..."` wake-word voice control.
+
 ### Prompt & Decrees
 
 ```text
@@ -103,22 +121,45 @@ doom@latveria:~# /help
 | --- | --- | --- |
 | `/help` | — | Display the full command protocol index |
 | `/files` | — | List all tracked source files in current workspace |
+| `/pwd` | — | Show the active workspace directory |
+| `/cd` / `/workspace` | `<dir>` | Switch active workspace directory mid-session |
 | `/read` | `<path>` | Render file contents with syntax highlighting |
 | `/add` | `<path>` | Inject file contents into the active conversation buffer |
 | `/save` | `<path>` | Preview diff and save the last generated code block |
-| `/undo` | `<path>` | Revert a modified file to its previous backup snapshot |
-| `/snapshots` | `[path]` | List all saved backups and timestamps |
-| `/run` | `<cmd>` | Execute a local shell command with safety checks |
+| `/undo` | `<path> \| workspace` | Revert a file or whole workspace to its latest snapshot |
+| `/snapshots` | `[path \| workspace]` | List file or workspace snapshots and timestamps |
+| `/run` / `!<cmd>` | `<cmd>` | Execute a local shell command with approval & safety checks |
+| `/bg` | `start \| list \| logs \| stop` | Manage background dev servers (`FastAPI`, `Flask`, `Vite`) |
+| `/sys` | `[ps <filter>]` | Show live CPU, RAM, disk telemetry or processes |
+| `/checkpoint` | `[msg]` | Save a full workspace snapshot (and optional git commit) |
+| `/build` | `<task>` | Force autonomous build/edit/test mode |
+| `/paste` | — | Enter multi-line block paste mode (`END` to submit) |
+| `/btw` | `<question>` | Ask a side question without modifying history or files |
 | `/plan` | `<task>` | Formulate a structured step-by-step implementation strategy |
 | `/review` | `<path>` | Execute a 4-point security and quality code audit |
-| `/fix` | `<path>` | Diagnose runtime errors and patch the target file |
+| `/fix` | `[path]` | Diagnose the last failed command or target file and repair it |
 | `/research` | `<query>` | Search workspace symbols and analyze usage patterns |
-| `/subagent` | `list` | `set <role>` | Switch agent persona (e.g., `planner`, `reviewer`, `coder`) |
-| `/model` | `list` | `set <name>` | List or switch active Ollama models on the fly |
-| `/theme` | `list` | `set <theme>` | Change terminal syntax highlighting palette |
-| `/session` | `save` | `load` | `list` | Archive and restore active chat sessions |
-| `/mcp` | `list` | `call <tool> <args>` | Inspect active MCP servers or invoke tools manually |
+| `/web` | `[query]` | Search the public web or launch the local Web UI (`--web`) |
+| `/github` | `<args>` | Run GitHub CLI (`gh`) workflows in the active workspace |
+| `/yolo` | — | Toggle session auto-approve for edits and shell commands |
+| `/agent` | `status \| permission` | Inspect or set Agent Core approval policies |
+| `/council` | `<task>` | Consult multiple installed models and synthesize |
+| `/skills` / `/plugins` | — | List discovered skills, plugins, and custom commands |
+| `/achievements` | — | View Latverian operational stats and unlocked milestones |
+| `/subagent` | `list \| set <role>` | Switch agent persona (`default`, `architect`, `reviewer`, `debugger`) |
+| `/model` | `list \| set \| auto` | List, pin, or enable task-aware automatic model routing |
+| `/theme` / `/palette` | `list \| set <name>` | Change syntax theme or Latverian terminal palette |
+| `/session` | `save \| load \| fork \| list` | Archive, restore, or fork named chat sessions |
+| `/mcp` | `list \| call <tool> <args>` | Inspect active MCP servers or invoke tools manually |
 | `/clear` | — | Purge conversational memory buffer and reset terminal |
+| `/remember` | `<fact>` | Store a persistent personal fact across sessions |
+| `/memory` | `[query]` | View stored user profile, facts, and notes |
+| `/forget` | `<query>` | Delete matching personal facts or notes |
+| `/briefing` | — | Generate DOOM's personal, system, git, and schedule briefing |
+| `/screen` | `[question]` | Capture a screenshot or analyze your screen with AI vision |
+| `/media` | `<up\|down\|mute\|play\|next\|prev>` | Control system volume and media playback |
+| `/speak` | `[on\|off\|doom\|natural\|fast\|test]` | Toggle spoken Doctor Doom voice replies or vocal profile |
+| `/voice` | `[talk\|test\|doom\|natural\|fast]` | Listen once via mic, run hands-free loop, or test Doctor Doom voice |
 | `/exit` | — | Terminate active DOOM session |
 
 ---
@@ -140,3 +181,31 @@ To wire external tool servers into DOOM, configure `.doom/mcp_servers.json` in y
 ```
 
 Once defined, DOOM automatically detects available functions and can call them autonomously during chat turns.
+
+## DOOM Agent Core
+
+DOOM includes a Latverian Agent Core for autonomous task-to-model routing,
+action approvals, and multi-model deliberation while preserving DOOM's terminal UI,
+prompts, snapshots, MCP configuration, and streaming/directive execution model.
+
+- `/model auto` enables task-aware model routing; `/model set <tag>` pins a model.
+- `/agent status` displays policy; `/agent permission <read|search|mcp|write|shell|network> <allow|ask|deny>` changes a policy.
+- `/council <prompt>` asks multiple installed Ollama models and synthesizes their answers.
+- File writes, shell directives, and manually invoked MCP tools use the configured approval policy.
+- Settings persist in `.doom/agent_core.json`.
+
+The Council defaults to the first three installed Ollama models. To choose specific
+models, set `council_models` in `.doom/agent_core.json` to an array of installed tags.
+
+---
+
+## 🏆 Hackathon Weapon Pack (Built-in Skills & Commands)
+
+DOOM ships with global hackathon engineering skills in `.doom/skills/` and workflow slash commands in `.doom/commands/`:
+
+- `/mvp <idea>` — Scaffold an entire working full-stack MVP (backend + SQLite seed data + polished frontend + `README.md`) and smoke-test endpoints.
+- `/ui <request>` — Build or upgrade a sleek, responsive, offline-safe frontend UI.
+- `/smoke` — Run syntax checks, tests, `bg_start` + `http_probe` live endpoint checks, and auto-repair failures.
+- `/polish` — Audit and patch UX rough edges, missing error/empty states, and crash risks like a hackathon judge.
+- `/pitch` — Generate a judge-ready `README.md` + timed 2-minute live demo script (`PITCH.md`).
+- `/bg start <cmd>` / `/bg list` / `/bg logs <id>` / `/bg stop <id|all>` — Run and inspect local dev servers without blocking DOOM.

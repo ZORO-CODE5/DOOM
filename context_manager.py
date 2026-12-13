@@ -2,10 +2,15 @@ import re
 from typing import Any, List, Dict
 
 class TokenContextManager:
-    def __init__(self, max_context_tokens: int = 4096, reserve_tokens: int = 1024):
+    def __init__(self, max_context_tokens: int = 8192, reserve_tokens: int = 1536):
         self.max_context_tokens = max_context_tokens
         self.reserve_tokens = reserve_tokens
         self.usable_limit = max_context_tokens - reserve_tokens
+
+    def set_limits(self, max_context_tokens: int) -> None:
+        self.max_context_tokens = max(2048, int(max_context_tokens))
+        self.reserve_tokens = min(2048, self.max_context_tokens // 4)
+        self.usable_limit = self.max_context_tokens - self.reserve_tokens
 
     def estimate_tokens(self, text: str) -> int:
         if not text:

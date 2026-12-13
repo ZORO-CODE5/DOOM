@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import random
 import re
+import shlex
+import subprocess
 import sys
 import textwrap
 from typing import Any
@@ -22,6 +24,7 @@ from context_manager import TokenContextManager
 from mcp_client import MCPManager
 from ollama_client import OllamaClient
 from prompts import (
+    CHAT_SYSTEM_PROMPT,
     SUBAGENT_ROLES,
     get_fix_message,
     get_initial_messages,
@@ -31,14 +34,37 @@ from prompts import (
 )
 from rich.align import Align
 from rich.console import Console
+from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
-from runner import CommandRunner
+from runner import BackgroundManager, CommandRunner
 from snapshots import SnapshotManager
-from storage import SessionStorage
+from storage import DoomStore, SessionStorage
+from agent_core import DoomAgentCore, build_unified_diff
+from doom_status import DoomStatusTracker
+from extensions import (
+    emit_plugin_event,
+    load_markdown_commands,
+    load_plugin_hooks,
+    load_plugins,
+    load_skills,
+)
+from system_tools import format_system_metrics, list_running_processes
+from tools import DoomToolkit, NEEDS_APPROVAL, TOOL_LABELS, web_search
+from web_ui import DoomWebContext, start_web_server
+from input_reader import read_multiline_block, read_user_prompt
+from jarvis_intents import match_and_execute_intent
+from memory import DoomMemory
+from pc_control import (
+    analyze_screen,
+    capture_screenshot,
+    get_battery_status,
+    media_control,
+)
+from voice import VOICE_PROFILES, VoiceEngine, contains_wake_word
 
 # Ensure UTF-8 output encoding on Windows consoles
 if sys.platform == "win32":
@@ -211,6 +237,9 @@ def display_help() -> None:
             "Inspect token context usage meter or force compact",
         ),
         ("/files", "", "List all tracked files in the workspace"),
+        ("/pwd", "", "Display the active workspace directory"),
+        ("/cd", "<dir>", "Switch active workspace folder mid-session"),
+        ("/workspace", "<dir>", "Alias for /cd to rebind workspace root"),
         ("/read", "<path>", "Display file contents with syntax highlighting"),
         ("/add", "<path>", "Load a local file into the AI's active context"),
         (
@@ -218,24 +247,46 @@ def display_help() -> None:
             "<path>",
             "Manually save the last generated code block to a file",
         ),
-        ("/undo", "<path>", "Revert a file to its previous backup snapshot"),
-        ("/snapshots", "[path]", "List saved file snapshots and timestamps"),
-        ("/run", "<cmd>", "Execute a shell command with safety confirmation"),
+        ("/undo", "<path> | workspace", "Revert a file or workspace to latest snapshot"),
+        ("/snapshots", "[path | workspace]", "List file or workspace snapshots"),
+        ("/run", "<cmd> (or !<cmd>)", "Execute a shell command with approval & safety checks"),
+        ("/bg", "start | list | logs | stop", "Manage background dev servers (FastAPI, Flask, Vite)"),
+        ("/sys", "[ps <filter>]", "Show live CPU, RAM, disk telemetry or active processes"),
+        ("/checkpoint", "[msg]", "Create a workspace snapshot (and optional git checkpoint)"),
+        ("/build", "<task>", "Force build mode: write files and run commands autonomously"),
+        ("/paste", "", "Enter multi-line block paste mode (finish with END)"),
+        ("/btw", "<question>", "Ask a quick side question without changing history/files"),
         ("/plan", "<task>", "Generate a structured implementation plan"),
         (
             "/review",
             "<path>",
             "Perform a 4-point code quality and security review",
         ),
-        ("/fix", "<path>", "Analyze runtime errors and generate a corrected file"),
+        ("/fix", "[path]", "Diagnose the last failed command or target file and fix it"),
         ("/research", "<query>", "Search symbols across files and analyze usage"),
+        ("/web", "[query]", "Search the public web or launch the local Web Dashboard"),
+        ("/github", "<args>", "Run GitHub CLI (gh) commands inside the workspace"),
+        ("/yolo", "", "Toggle auto-approve for edits and shell commands in session"),
         ("/subagent", "list | set <role>", "Inspect or switch active persona"),
         (
             "/session",
-            "save | load | list",
-            "Persist or restore named chat sessions",
+            "save | load | fork | list",
+            "Persist, restore, or fork named chat sessions",
         ),
-        ("/model", "list | set <name>", "List or switch active Ollama models"),
+        ("/model", "list | set <name> | auto", "List, switch, or enable automatic model routing"),
+        ("/agent", "status | permission <category> <allow|ask|deny>", "Configure Agent Core approvals and policy"),
+        ("/council", "<task>", "Convene multiple installed models and synthesize their answers"),
+        ("/skills", "", "List discovered SKILL.md modules"),
+        ("/plugins", "", "List discovered plugins and custom markdown commands"),
+        ("/remember", "<fact>", "Store a persistent personal fact across sessions"),
+        ("/memory", "[query]", "Inspect stored personal profile, facts, and notes"),
+        ("/forget", "<query>", "Remove matching facts or notes from memory"),
+        ("/briefing", "", "Show DOOM's morning/status briefing"),
+        ("/screen", "[question]", "Capture screenshot or analyze active screen via AI"),
+        ("/media", "<up|down|mute|play|next|prev>", "Control system volume and media playback"),
+        ("/speak", "[on|off|doom|natural|fast|test]", "Toggle Doctor Doom voice replies or vocal profile"),
+        ("/voice", "[talk|test|doom|natural|fast]", "Listen via mic, hands-free loop, or test Doctor Doom voice"),
+        ("/achievements", "", "Show Latverian operational stats and milestones"),
         (
             "/theme",
             "list | set <theme>",
@@ -436,7 +487,7 @@ def infer_extension_from_lang_or_code(lang: str, code: str) -> str:
 
 
 def parse_all_file_blocks(
-    response_text: str, user_task: str
+    response_text: str, user_task: str, strict: bool = False
 ) -> list[tuple[str, str]]:
     """Intelligently extracts all file paths and associated code blocks from model response.
 
@@ -524,7 +575,8 @@ def parse_all_file_blocks(
             assigned_files.add(fname)
 
     # Second pass: assign untagged blocks using fallback parser
-    unassigned_blocks = [b for b in raw_blocks if not b.explicit_file]
+    # strict=True: never guess filenames; untagged blocks are NOT written.
+    unassigned_blocks = [] if strict else [b for b in raw_blocks if not b.explicit_file]
 
     for block in unassigned_blocks:
         target_name = None
@@ -636,9 +688,13 @@ def execute_file_writes(
     context: ProjectContext,
     snapshots: SnapshotManager,
     palette: dict[str, str],
+    agent_core: DoomAgentCore | None = None,
+    status_tracker: DoomStatusTracker | None = None,
+    store: DoomStore | None = None,
+    task_id: str | None = None,
 ) -> list[str]:
-    """Extracts all code blocks and writes them safely to disk with snapshotting."""
-    files_to_write = parse_all_file_blocks(response_text, user_task)
+    """Extracts code blocks and writes them only after Agent Core approval (with diff preview)."""
+    files_to_write = parse_all_file_blocks(response_text, user_task, strict=True)
     written_files = []
 
     for filepath_str, code_content in files_to_write:
@@ -648,6 +704,13 @@ def execute_file_writes(
             context, "resolve_path", lambda p: context.root_path / p
         )
         target_path = resolve_fn(filepath_str)
+
+        diff_text = build_unified_diff(target_path, code_content, filepath_str)
+        if agent_core and not agent_core.approve(
+            "file_write", filepath_str, palette, diff_text=diff_text
+        ):
+            console.print(f"[yellow]Decree withheld; write declined for {filepath_str}.[/yellow]")
+            continue
 
         # Snapshot before modifying existing file
         if target_path.exists():
@@ -659,6 +722,8 @@ def execute_file_writes(
         target_path.parent.mkdir(parents=True, exist_ok=True)
         target_path.write_text(code_content, encoding="utf-8")
         written_files.append(filepath_str)
+        if store and task_id:
+            store.add_artifact(task_id, "file", filepath_str, filepath_str)
 
         p = palette["primary"]
         a = palette["accent"]
@@ -671,6 +736,11 @@ def execute_file_writes(
                 padding=(0, 2),
             )
         )
+
+    if status_tracker and written_files:
+        newly = status_tracker.record_files_written(len(written_files))
+        for title in newly:
+            console.print(f"[{palette['accent']}]⚜ Milestone Unlocked: {title} ⚜[/{palette['accent']}]")
 
     return written_files
 
@@ -740,6 +810,207 @@ def extract_execute_commands(response_text: str) -> list[str]:
 # AUTONOMOUS AGENT LOOP & SELF-CORRECTION
 # ==============================================================================
 
+BUILD_VERBS = re.compile(
+    r"\b(create|build|make|write|implement|generate|scaffold|fix|refactor|"
+    r"debug|install|run|execute|test|add|update|edit|delete|rename|deploy|"
+    r"convert|port|patch|open|launch|schedule|remind|notify|clipboard)\b",
+    re.IGNORECASE,
+)
+FILE_TOKEN = re.compile(
+    r"[\w\-/\\]+\.(py|js|ts|html|css|json|md|sh|bat|java|c|cpp|go|rs|sql|toml|yaml|yml)\b",
+    re.IGNORECASE,
+)
+
+
+QUESTION_START = re.compile(
+    r"^\s*(what|why|how|who|when|where|which|explain|describe|tell|show me|"
+    r"is|are|can|could|do|does|did|should|hi|hello|hey|yo|sup|thanks|thank)\b",
+    re.IGNORECASE,
+)
+EXPLICIT_ACTION_REQUEST = re.compile(
+    r"\b(create|build|scaffold|write|implement|generate|refactor|patch|deploy)\s+"
+    r"(a|an|the|this|my|me|new|full)\b|\b(fix|debug|edit|update|delete|rename)\s+"
+    r"[\w\-/\\.]+|\b(open|launch|remind|schedule|notify)\b|\b(cpu|ram|memory|disk|system|processes)\b",
+    re.IGNORECASE,
+)
+
+
+def is_build_request(text: str) -> bool:
+    """Heuristic: does this message ask DOOM to build/modify/run something?
+
+    Questions and greetings stay in fast conversational mode unless they contain
+    an explicit file target or imperative build/fix/command action.
+    """
+    if FILE_TOKEN.search(text):
+        return True
+    if EXPLICIT_ACTION_REQUEST.search(text) and not re.match(r"^\s*(what is|explain|why does)\b", text, re.IGNORECASE):
+        return True
+    if QUESTION_START.search(text):
+        return False
+    return bool(BUILD_VERBS.search(text))
+
+
+def _compact_chat_history(messages: list[dict[str, Any]], limit: int = 6) -> list[dict[str, Any]]:
+    """Keeps recent conversational turns compact so casual chat prefill stays instant."""
+    recent = [m for m in messages if m.get("role") != "system"][-limit:]
+    trimmed = []
+    for m in recent:
+        content = str(m.get("content", ""))
+        if len(content) > 500:
+            content = content[:500] + "\n...[truncated]"
+        trimmed.append({"role": m.get("role", "user"), "content": content})
+    return trimmed
+
+
+def run_chat_turn(
+    user_input: str,
+    messages: list[dict[str, Any]],
+    ollama_client: OllamaClient,
+    palette: dict[str, str],
+    agent_core: DoomAgentCore | None = None,
+    status_tracker: DoomStatusTracker | None = None,
+    memory_summary: str = "",
+) -> str:
+    """Fast conversational turn: warm model, lean context, zero tool overhead."""
+    if agent_core:
+        agent_core.select_model(user_input, sticky_for_chat=True)
+    if status_tracker:
+        status_tracker.set_state("reasoning")
+
+    history = _compact_chat_history(messages, limit=6)
+    system_prompt = (
+        f"{CHAT_SYSTEM_PROMPT}\n\nPERSONAL USER MEMORY:\n{memory_summary}"
+        if memory_summary
+        else CHAT_SYSTEM_PROMPT
+    )
+    chat_msgs = (
+        [{"role": "system", "content": system_prompt}]
+        + history
+        + [{"role": "user", "content": user_input}]
+    )
+    p = palette["primary"]
+    console.print(f"[{p}]DOOM:[/{p}] ", end="")
+    collected: list[str] = []
+    for chunk in ollama_client.stream_chat(
+        chat_msgs, num_ctx=2048, keep_alive="10m", disable_thinking=True
+    ):
+        sys.stdout.write(chunk)
+        sys.stdout.flush()
+        collected.append(chunk)
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+    reply = "".join(collected)
+    messages.append({"role": "user", "content": user_input})
+    messages.append({"role": "assistant", "content": reply})
+    if status_tracker:
+        status_tracker.set_state("idle")
+    return reply
+
+
+def run_btw_turn(
+    question: str,
+    messages: list[dict[str, Any]],
+    ollama_client: OllamaClient,
+    palette: dict[str, str],
+    agent_core: DoomAgentCore | None = None,
+) -> str:
+    """Side question answered without mutating main conversation history or files."""
+    if agent_core:
+        agent_core.select_model(question, sticky_for_chat=True)
+    history = _compact_chat_history(messages, limit=4)
+    side_msgs = (
+        [{"role": "system", "content": CHAT_SYSTEM_PROMPT}]
+        + history
+        + [{"role": "user", "content": question}]
+    )
+    p = palette["primary"]
+    console.print(f"[{p}]DOOM (Side Query):[/{p}] ", end="")
+    collected: list[str] = []
+    for chunk in ollama_client.stream_chat(
+        side_msgs, num_ctx=2048, keep_alive="10m", disable_thinking=True
+    ):
+        sys.stdout.write(chunk)
+        sys.stdout.flush()
+        collected.append(chunk)
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+    return "".join(collected)
+
+
+def _dispatch_native_tool(
+    tool_name: str,
+    args: dict[str, Any],
+    toolkit: DoomToolkit,
+    mcp: MCPManager | None,
+    agent_core: DoomAgentCore | None,
+    palette: dict[str, str],
+    status_tracker: DoomStatusTracker | None = None,
+    store: DoomStore | None = None,
+    run_id: str | None = None,
+    task_id: str | None = None,
+    plugin_hooks: list[Any] | None = None,
+) -> str:
+    """Executes a single native or MCP tool call with approval, diff preview, and logging."""
+    target = str(
+        args.get("path") or args.get("command") or args.get("query") or tool_name
+    )
+    diff_text: str | None = None
+    if tool_name == "write_file" and args.get("path"):
+        diff_text = build_unified_diff(
+            toolkit.root / str(args["path"]),
+            str(args.get("content", "")),
+            str(args["path"]),
+        )
+    elif tool_name == "edit_file" and args.get("path"):
+        p = toolkit.root / str(args["path"])
+        old_s = str(args.get("old_string", ""))
+        new_s = str(args.get("new_string", ""))
+        if p.is_file() and old_s:
+            cur = p.read_text(encoding="utf-8", errors="replace")
+            if cur.count(old_s) == 1:
+                diff_text = build_unified_diff(
+                    p, cur.replace(old_s, new_s, 1), str(args["path"])
+                )
+
+    requires_prompt = (tool_name in NEEDS_APPROVAL) or tool_name.startswith("mcp__")
+    if agent_core:
+        policy = agent_core.resolve_policy(tool_name)
+        if policy == "deny" or (
+            (requires_prompt or policy == "ask")
+            and not agent_core.approve(tool_name, target, palette, diff_text=diff_text)
+        ):
+            return "The user declined this action."
+
+    label = TOOL_LABELS.get(tool_name, tool_name)
+    console.print(f"[dim cyan]  ⚡ {label}:[/dim cyan] [bold white]{target}[/bold white]")
+
+    if tool_name.startswith("mcp__") and mcp:
+        real_name = tool_name[5:]
+        res = mcp.call_tool(real_name, args)
+    else:
+        res = toolkit.execute(tool_name, args)
+
+    if status_tracker:
+        status_tracker.record_tool_call()
+    if store and run_id:
+        store.add_activity(
+            run_id,
+            tool_name,
+            f"{label}: {target}",
+            res[:1000],
+            "error" if res.startswith("Error") else "success",
+        )
+        if task_id and tool_name in {"write_file", "edit_file"} and not res.startswith("Error"):
+            store.add_artifact(task_id, "file", target, target)
+    if plugin_hooks:
+        emit_plugin_event(plugin_hooks, "tool_after", name=tool_name, args=args, result=res)
+
+    preview = res.splitlines()[:6]
+    if preview:
+        console.print(f"[dim]{chr(10).join(preview)}[/dim]")
+    return res
+
+
 def run_autonomous_loop(
     user_task: str,
     messages: list[dict[str, Any]],
@@ -750,8 +1021,29 @@ def run_autonomous_loop(
     token_mgr: TokenContextManager,
     palette: dict[str, str],
     max_turns: int = 5,
+    agent_core: DoomAgentCore | None = None,
+    status_tracker: DoomStatusTracker | None = None,
+    toolkit: DoomToolkit | None = None,
+    mcp: MCPManager | None = None,
+    store: DoomStore | None = None,
+    task_id: str | None = None,
+    plugin_hooks: list[Any] | None = None,
 ) -> str:
-    """Executes the autonomous loop with dynamic file tree awareness and multi-turn self-repair."""
+    """Executes the autonomous loop with native tool calling, directive fallback, and self-repair."""
+    if agent_core:
+        selected = agent_core.select_model(user_task)
+        if selected:
+            console.print(f"[dim green]Agent Core selected model: {selected}[/dim green]")
+            if hasattr(ollama_client, "get_context_length") and hasattr(token_mgr, "set_limits"):
+                token_mgr.set_limits(ollama_client.get_context_length(selected))
+
+    if status_tracker:
+        status_tracker.set_state("reasoning")
+
+    run_id = store.start_run(task_id, ollama_client.model_name) if (store and task_id) else None
+    if plugin_hooks:
+        emit_plugin_event(plugin_hooks, "turn_start", task=user_task)
+
     # Prepend dynamic workspace context awareness
     tree_context = get_workspace_tree_summary(context, max_files=20)
     initial_user_prompt = f"{tree_context}\n\n[USER DECREE]:\n{user_task}"
@@ -759,6 +1051,97 @@ def run_autonomous_loop(
 
     last_response = ""
     turn = 0
+    seen_directive_states: set[tuple[str, tuple[str, ...]]] = set()
+    seen_tool_sigs: set[tuple[str, str]] = set()
+    had_prior_error = False
+
+    # Attempt native function-calling rounds first when toolkit is active
+    use_tools = bool(toolkit) and hasattr(ollama_client, "chat_with_tools")
+    if use_tools:
+        mcp_tools = mcp.get_all_tools() if mcp else []
+        schemas = DoomToolkit.get_schemas(mcp_tools)
+        for _round in range(max_turns):
+            messages = token_mgr.compact_history(messages, ollama_client)
+            resp = ollama_client.chat_with_tools(messages, schemas)
+            if resp.get("error"):
+                break  # Fall back to streaming directive loop
+            tool_calls = resp.get("tool_calls") or []
+            content = resp.get("content") or ""
+            if not tool_calls:
+                if content:
+                    p = palette["primary"]
+                    console.print(f"[{p}]DOOM:[/{p}] ", end="")
+                    console.print(content, markup=False, highlight=False)
+                    last_response = content
+                    messages.append({"role": "assistant", "content": content})
+                    execute_file_writes(
+                        content, user_task, context, snapshots, palette,
+                        agent_core, status_tracker, store, task_id,
+                    )
+                    cmds = extract_execute_commands(content)
+                    if not cmds:
+                        if status_tracker:
+                            status_tracker.set_state("victorious")
+                        if store and run_id and task_id:
+                            store.finish_run(run_id, task_id, "ready")
+                        return last_response
+                break
+
+            sigs = {
+                (tc["name"], json.dumps(tc["arguments"], sort_keys=True))
+                for tc in tool_calls
+            }
+            if sigs.issubset(seen_tool_sigs):
+                console.print(
+                    "[bold yellow]Loop guard triggered: model repeated identical tool calls. Stopping.[/bold yellow]"
+                )
+                if status_tracker:
+                    status_tracker.set_state("error")
+                if store and run_id and task_id:
+                    store.finish_run(run_id, task_id, "blocked", "Repeated tool calls")
+                return content or last_response
+            seen_tool_sigs.update(sigs)
+
+            messages.append({
+                "role": "assistant",
+                "content": content,
+                "tool_calls": [
+                    {
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                    }
+                    for tc in tool_calls
+                ],
+            })
+            if status_tracker:
+                status_tracker.set_state("coding")
+            for tc in tool_calls:
+                tool_out = _dispatch_native_tool(
+                    tc["name"],
+                    tc["arguments"],
+                    toolkit,
+                    mcp,
+                    agent_core,
+                    palette,
+                    status_tracker,
+                    store,
+                    run_id,
+                    task_id,
+                    plugin_hooks,
+                )
+                messages.append({
+                    "role": "tool",
+                    "name": tc["name"],
+                    "tool_call_id": tc["id"],
+                    "content": tool_out,
+                })
+        else:
+            if status_tracker:
+                status_tracker.set_state("victorious")
+            if store and run_id and task_id:
+                store.finish_run(run_id, task_id, "ready")
+            return last_response
 
     while turn < max_turns:
         turn += 1
@@ -768,27 +1151,47 @@ def run_autonomous_loop(
         console.print(f"[{p}]DOOM (Agent Step {turn}/{max_turns}):[/{p}] ", end="")
         collected = []
         for chunk in ollama_client.stream_chat(messages):
-            console.print(chunk, end="")
+            console.print(chunk, end="", markup=False, highlight=False)
             collected.append(chunk)
         console.print()
 
         last_response = "".join(collected)
         messages.append({"role": "assistant", "content": last_response})
 
+        if status_tracker:
+            status_tracker.set_state("coding")
+
         # Enact file writes
         execute_file_writes(
-            last_response, user_task, context, snapshots, palette
+            last_response,
+            user_task,
+            context,
+            snapshots,
+            palette,
+            agent_core,
+            status_tracker,
+            store,
+            task_id,
         )
 
         # Parse execution commands
         commands = extract_execute_commands(last_response)
 
+        state_sig = (last_response.strip(), tuple(commands))
+        if state_sig in seen_directive_states and commands:
+            console.print(
+                "[bold yellow]Loop guard triggered: model repeated the exact same response and commands.[/bold yellow]"
+            )
+            break
+        seen_directive_states.add(state_sig)
+
         if not commands:
-            # If no command directives were emitted, the task turn is concluded
             break
 
         has_error = False
         command_feedbacks = []
+        if status_tracker:
+            status_tracker.set_state("executing")
 
         for cmd in commands:
             is_safe, reason = runner.is_safe(cmd)
@@ -800,13 +1203,19 @@ def run_autonomous_loop(
                 has_error = True
                 continue
 
+            if agent_core and not agent_core.approve("shell", cmd, palette):
+                command_feedbacks.append(
+                    f"Command `{cmd}` was declined by Agent Core approval policy."
+                )
+                has_error = True
+                continue
+
             console.print(
-                f"[dim yellow]Auto-executing decree:[/dim yellow] [bold"
+                f"[dim yellow]Executing approved decree:[/dim yellow] [bold"
                 f" white]{cmd}[/bold white]"
             )
             result = runner.execute(cmd)
 
-            # Support both dict and object with dot attributes
             stdout = str(
                 result.get("stdout", "")
                 if isinstance(result, dict)
@@ -832,10 +1241,21 @@ def run_autonomous_loop(
                     Panel(stderr, title=f"Error: {cmd}", border_style="red")
                 )
 
-            # Failure occurs if returncode is non-zero or STDERR is non-empty
             cmd_failed = (returncode != 0) or bool(stderr)
             if cmd_failed:
                 has_error = True
+                had_prior_error = True
+
+            if status_tracker:
+                status_tracker.record_command(not cmd_failed)
+            if store and run_id:
+                store.add_activity(
+                    run_id,
+                    "shell",
+                    f"Run: {cmd}",
+                    (stdout + "\n" + stderr).strip()[:1000],
+                    "error" if cmd_failed else "success",
+                )
 
             command_feedbacks.append(
                 f"Command `{cmd}` completed with exit code {returncode}.\n"
@@ -844,10 +1264,20 @@ def run_autonomous_loop(
             )
 
         if not has_error:
+            if had_prior_error and status_tracker:
+                for title in status_tracker.record_self_heal():
+                    console.print(
+                        f"[{palette['accent']}]⚜ Milestone Unlocked: {title} ⚜[/{palette['accent']}]"
+                    )
+            if status_tracker:
+                status_tracker.set_state("victorious")
             console.print(
                 f"[{palette['accent']}]⚜ Execution completed flawlessly. Sovereign decree enacted. ⚜[/{palette['accent']}]"
             )
             break
+
+        if status_tracker:
+            status_tracker.set_state("error")
 
         if turn >= max_turns:
             console.print(
@@ -855,7 +1285,6 @@ def run_autonomous_loop(
             )
             break
 
-        # Trigger multi-turn self-correction loop
         updated_tree = get_workspace_tree_summary(context, max_files=20)
         repair_prompt = (
             f"{updated_tree}\n\n"
@@ -871,6 +1300,10 @@ def run_autonomous_loop(
         )
         messages.append({"role": "user", "content": repair_prompt})
 
+    if store and run_id and task_id:
+        store.finish_run(run_id, task_id, "ready")
+    if plugin_hooks:
+        emit_plugin_event(plugin_hooks, "turn_end", task=user_task, response=last_response)
     return last_response
 
 
@@ -878,7 +1311,14 @@ def run_autonomous_loop(
 # INTERACTIVE REPL DRIVER
 # ==============================================================================
 
-def main(palette_choice: str = "latveria") -> None:
+def main(
+    palette_choice: str = "latveria",
+    web_mode: bool = False,
+    web_port: int = 8765,
+    exec_task: str | None = None,
+    yolo_mode: bool = False,
+    voice_mode: bool = False,
+) -> None:
     if palette_choice == "random":
         current_palette_name = random.choice(list(DOOM_PALETTES.keys()))
     elif palette_choice in DOOM_PALETTES:
@@ -886,7 +1326,8 @@ def main(palette_choice: str = "latveria") -> None:
     else:
         current_palette_name = "latveria"
 
-    set_terminal_window_color(current_palette_name)
+    if not exec_task:
+        set_terminal_window_color(current_palette_name)
     palette = DOOM_PALETTES[current_palette_name]
 
     # Workspace root is dynamically initialized to current working directory
@@ -896,10 +1337,23 @@ def main(palette_choice: str = "latveria") -> None:
 
     context = ProjectContext(workspace_root)
     runner = CommandRunner(workspace_root)
+    bg_manager = BackgroundManager(runner)
     snapshots = SnapshotManager(workspace_root)
     storage = SessionStorage(origin_dir)
+    store = DoomStore(origin_dir)
+    memory = DoomMemory(origin_dir)
+    voice = VoiceEngine()
     ollama_client = OllamaClient()
-    token_mgr = TokenContextManager(max_context_tokens=4096, reserve_tokens=1024)
+    agent_core = DoomAgentCore(workspace_root, ollama_client)
+    if yolo_mode:
+        agent_core.yolo = True
+    status_tracker = DoomStatusTracker(origin_dir)
+
+    # Load skills, custom markdown slash commands, and Python plugin hooks
+    skills = load_skills(workspace_root, origin_dir)
+    custom_commands = load_markdown_commands(workspace_root, origin_dir)
+    plugins = load_plugins(workspace_root, origin_dir)
+    plugin_hooks = load_plugin_hooks(workspace_root, origin_dir)
 
     # Load MCP servers from repo origin, with fallback to workspace config if present
     mcp = MCPManager(origin_dir)
@@ -909,29 +1363,315 @@ def main(palette_choice: str = "latveria") -> None:
         ws_mcp.load_servers()
         mcp.sessions.update(ws_mcp.sessions)
 
+    token_mgr = TokenContextManager()
+
+    toolkit = DoomToolkit(
+        workspace_root,
+        runner,
+        snapshots,
+        bg_manager,
+        memory=memory,
+        ollama_client=ollama_client,
+    )
+
+    # Ensure Ollama daemon is reachable and calibrate dynamic context budget
+    ok_ollama, ollama_msg = ollama_client.ensure_running(wait_seconds=3.0)
+    if ok_ollama:
+        token_mgr.set_limits(ollama_client.get_context_length())
+
+    def rebind_workspace(new_path: Path) -> None:
+        nonlocal workspace_root, context, skills, custom_commands, plugins, plugin_hooks, active_task
+        workspace_root = new_path.resolve()
+        os.chdir(workspace_root)
+        context = ProjectContext(workspace_root)
+        runner.set_working_dir(workspace_root)
+        snapshots = SnapshotManager(workspace_root)
+        agent_core.set_workspace(workspace_root)
+        toolkit.set_workspace(workspace_root, runner, snapshots)
+        skills = load_skills(workspace_root, origin_dir)
+        custom_commands = load_markdown_commands(workspace_root, origin_dir)
+        plugins = load_plugins(workspace_root, origin_dir)
+        plugin_hooks = load_plugin_hooks(workspace_root, origin_dir)
+        active_task = store.create_task(
+            workspace_root, f"Session: {workspace_root.name}", ollama_client.model_name
+        )
+
+    active_task = store.create_task(
+        workspace_root, f"Session: {workspace_root.name}", ollama_client.model_name
+    )
+
+    # Headless one-shot execution mode
+    if exec_task:
+        task_str = exec_task.strip()
+        if task_str.startswith("!"):
+            res = runner.execute(task_str[1:].strip())
+            if res.get("stdout"):
+                print(res["stdout"])
+            if res.get("stderr"):
+                print(res["stderr"], file=sys.stderr)
+            exit_code = 0 if res.get("returncode", 0) == 0 else 1
+        else:
+            handled_intent, intent_reply, _ = match_and_execute_intent(
+                task_str,
+                workspace_root,
+                memory=memory,
+                ollama_client=ollama_client,
+                agent_core=agent_core,
+                palette=palette,
+                bg_manager=bg_manager,
+                voice_engine=voice,
+            )
+            if handled_intent:
+                print(intent_reply)
+                if voice_mode:
+                    voice.speak(intent_reply, block=True)
+                exit_code = 0
+            else:
+                skills_summary = "\n".join(
+                    f"- {s.name}: {s.instructions.splitlines()[0][:120]}" for s in skills
+                )
+                msgs = get_initial_messages(
+                    "default",
+                    skills_summary,
+                    memory_summary=memory.prompt_summary(),
+                )
+                prompt_text = task_str
+                if task_str.startswith("/"):
+                    key = task_str.split()[0].lstrip("/").lower()
+                    extra = task_str[len(key) + 1:].strip()
+                    if key in custom_commands:
+                        prompt_text = (
+                            f"{custom_commands[key]}\n\n{extra}".strip()
+                            if extra
+                            else custom_commands[key]
+                        )
+                run_autonomous_loop(
+                    user_task=prompt_text,
+                    messages=msgs,
+                    ollama_client=ollama_client,
+                    runner=runner,
+                    context=context,
+                    snapshots=snapshots,
+                    token_mgr=token_mgr,
+                    palette=palette,
+                    agent_core=agent_core,
+                    status_tracker=status_tracker,
+                    toolkit=toolkit,
+                    mcp=mcp,
+                    store=store,
+                    task_id=active_task["id"],
+                    plugin_hooks=plugin_hooks,
+                )
+                exit_code = 0
+        bg_manager.stop_all()
+        mcp.shutdown()
+        store.close()
+        if exit_code != 0:
+            sys.exit(exit_code)
+        return
+
+    if web_mode:
+        web_ctx = DoomWebContext(
+            store,
+            ollama_client,
+            agent_core,
+            toolkit,
+            status_tracker,
+        )
+        console.print(
+            f"[{palette['accent']}]⚜ Launching DOOM Web Console at http://127.0.0.1:{web_port} (Ctrl+C to stop) ⚜[/{palette['accent']}]"
+        )
+        start_web_server(
+            web_ctx,
+            host="127.0.0.1",
+            port=web_port,
+            open_browser=True,
+            block=True,
+        )
+        bg_manager.stop_all()
+        mcp.shutdown()
+        store.close()
+        return
+
     current_theme = "monokai"
     active_subagent = "default"
-    messages = get_initial_messages(active_subagent)
+    speak_replies = bool(voice_mode)
+    skills_summary = "\n".join(f"- {s.name}: {s.instructions.splitlines()[0][:120]}" for s in skills)
+    messages = get_initial_messages(
+        active_subagent,
+        skills_summary,
+        memory_summary=memory.prompt_summary(),
+    )
     last_assistant_response = ""
+    input_history: list[str] = []
+
+    def _maybe_speak(text: str) -> None:
+        if speak_replies and text:
+            voice.speak(text, block=False)
+
+    def _handle_natural_turn(raw_text: str) -> None:
+        nonlocal last_assistant_response, speak_replies
+        normalized_query = re.sub(r"[^\w\s]", "", raw_text.strip().lower())
+        who_triggers = {
+            "who are you",
+            "who are u",
+            "who r u",
+            "who is doom",
+            "who are you doom",
+            "tell me who you are",
+        }
+        if normalized_query in who_triggers:
+            p = palette["primary"]
+            m = palette["metal"]
+            a = palette["accent"]
+            console.print(
+                Panel(
+                    f"[{m}]{DOOM_EASTER_EGG_SPEECH}[/{m}]",
+                    title=f"[{a}]⚜ THE MONARCH OF LATVERIA ⚜[/{a}]",
+                    border_style=p,
+                    padding=(1, 2),
+                )
+            )
+            messages.append({"role": "user", "content": raw_text})
+            messages.append({"role": "assistant", "content": DOOM_EASTER_EGG_SPEECH})
+            last_assistant_response = DOOM_EASTER_EGG_SPEECH
+            _maybe_speak(DOOM_EASTER_EGG_SPEECH)
+            return
+
+        handled_intent, intent_reply, toggle_voice = match_and_execute_intent(
+            raw_text,
+            workspace_root,
+            memory=memory,
+            ollama_client=ollama_client,
+            agent_core=agent_core,
+            palette=palette,
+            bg_manager=bg_manager,
+            voice_engine=voice,
+        )
+        if handled_intent:
+            if toggle_voice is not None:
+                speak_replies = toggle_voice
+                if not toggle_voice:
+                    voice.stop()
+            p = palette["primary"]
+            a = palette["accent"]
+            console.print(
+                Panel(
+                    intent_reply,
+                    title=f"[{a}]⚜ DOOM JARVIS ⚜[/{a}]",
+                    border_style=p,
+                    padding=(0, 1),
+                )
+            )
+            store.add_message(active_task["id"], "user", raw_text)
+            store.add_message(active_task["id"], "assistant", intent_reply, "jarvis-router")
+            messages.append({"role": "user", "content": raw_text})
+            messages.append({"role": "assistant", "content": intent_reply})
+            last_assistant_response = intent_reply
+            _maybe_speak(intent_reply)
+            return
+
+        turn_start = len(messages)
+        store.add_message(active_task["id"], "user", raw_text)
+        try:
+            if is_build_request(raw_text):
+                last_assistant_response = run_autonomous_loop(
+                    user_task=raw_text,
+                    messages=messages,
+                    ollama_client=ollama_client,
+                    runner=runner,
+                    context=context,
+                    snapshots=snapshots,
+                    token_mgr=token_mgr,
+                    palette=palette,
+                    agent_core=agent_core,
+                    status_tracker=status_tracker,
+                    toolkit=toolkit,
+                    mcp=mcp,
+                    store=store,
+                    task_id=active_task["id"],
+                    plugin_hooks=plugin_hooks,
+                )
+            else:
+                last_assistant_response = run_chat_turn(
+                    raw_text,
+                    messages,
+                    ollama_client,
+                    palette,
+                    agent_core=agent_core,
+                    status_tracker=status_tracker,
+                    memory_summary=memory.prompt_summary(),
+                )
+            store.add_message(
+                active_task["id"],
+                "assistant",
+                last_assistant_response,
+                ollama_client.model_name,
+            )
+            _maybe_speak(last_assistant_response)
+        except KeyboardInterrupt:
+            del messages[turn_start:]
+            status_tracker.set_state("idle")
+            console.print("\n[dim]Interrupted. That turn was discarded.[/dim]")
 
     console.clear()
     initial_stats = token_mgr.get_usage_stats(messages)
     print_banner(
         ollama_client.model_name, active_subagent, palette, initial_stats
     )
+    console.print(f"  {status_tracker.badge_markup(palette)}  [dim]|  Workspace: {workspace_root}[/dim]")
+    if speak_replies:
+        console.print(f"  [{palette['accent']}]Voice output: ON[/{palette['accent']}]  [dim](/speak off to mute, /voice talk for mic loop)[/dim]")
+        _maybe_speak("DOOM awakens. At your command.")
+    if not ok_ollama:
+        console.print(f"[yellow]  Notice: {ollama_msg}[/yellow]")
 
     while True:
         prompt_tag = palette["prompt"]
         try:
-            user_input = Prompt.ask(
+            user_input = read_user_prompt(
                 f"\n[{prompt_tag}]doom[/{prompt_tag}][yellow]@[/yellow][{prompt_tag}]latveria[/{prompt_tag}]:[bold"
-                f" white]~[/bold white][{prompt_tag}]#[/{prompt_tag}]"
+                f" white]~[/bold white][{prompt_tag}]#[/{prompt_tag}] ",
+                console,
+                history=input_history,
             ).strip()
         except (KeyboardInterrupt, EOFError):
             console.print("\n[dim]Doom withdraws. Session terminated.[/dim]")
             break
 
         if not user_input:
+            continue
+
+        if user_input.lower() == "/paste":
+            try:
+                user_input = read_multiline_block(console, palette)
+            except KeyboardInterrupt:
+                console.print("\n[dim]Paste canceled.[/dim]")
+                continue
+            if not user_input:
+                continue
+
+        if not input_history or input_history[-1] != user_input:
+            input_history.append(user_input)
+
+        # Fast shell shorthand: !<cmd>
+        if user_input.startswith("!"):
+            command_str = user_input[1:].strip()
+            if not command_str:
+                continue
+            is_safe, reason = runner.is_safe(command_str)
+            if not is_safe:
+                console.print(f"[bold red]Command Blocked:[/bold red] {reason}")
+                continue
+            if not agent_core.approve("shell", command_str, palette):
+                console.print("[dim]Command execution canceled.[/dim]")
+                continue
+            res = runner.execute(command_str)
+            if res.get("stdout"):
+                console.print(Panel(res["stdout"], title="stdout", border_style=palette["primary"]))
+            if res.get("stderr"):
+                console.print(Panel(res["stderr"], title="stderr", border_style="red"))
+            console.print(f"[dim]Exited with code {res.get('returncode', 0)}[/dim]")
             continue
 
         if user_input.startswith("/"):
@@ -1147,7 +1887,11 @@ def main(palette_choice: str = "latveria") -> None:
 
             elif cmd == "/undo":
                 if not arg1:
-                    console.print("[red]Usage: /undo <filepath>[/red]")
+                    console.print("[red]Usage: /undo <filepath> | /undo workspace[/red]")
+                    continue
+                if arg1.lower() == "workspace":
+                    ok, msg = snapshots.restore_latest_workspace_snapshot()
+                    console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
                     continue
                 restore_fn = getattr(
                     snapshots,
@@ -1168,6 +1912,23 @@ def main(palette_choice: str = "latveria") -> None:
                     console.print("[red]Snapshot restoration engine unavailable.[/red]")
 
             elif cmd == "/snapshots":
+                if arg1.lower() == "workspace":
+                    ws_snaps = snapshots.list_workspace_snapshots()
+                    if not ws_snaps:
+                        console.print("[yellow]No workspace snapshots found.[/yellow]")
+                    else:
+                        table = Table(
+                            title="Workspace Snapshots",
+                            border_style=palette["primary"],
+                            header_style="bold yellow",
+                        )
+                        table.add_column("Snapshot ID", style=palette["primary"])
+                        table.add_column("Timestamp", style="yellow")
+                        table.add_column("Path", style="dim white")
+                        for s in ws_snaps:
+                            table.add_row(s["id"], s["timestamp"], s["path"])
+                        console.print(table)
+                    continue
                 all_snapshots = snapshots.list_snapshots(arg1 if arg1 else "")
                 if not all_snapshots:
                     console.print("[yellow]No snapshots found.[/yellow]")
@@ -1186,6 +1947,9 @@ def main(palette_choice: str = "latveria") -> None:
                         bp = snap.get("backup_path") or snap.get("backup_name", "")
                         table.add_row(orig, ts, bp)
                     console.print(table)
+                if arg1.lower() == "create":
+                    ok, msg = snapshots.create_workspace_snapshot()
+                    console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
 
             elif cmd == "/run":
                 command_str = user_input[4:].strip()
@@ -1231,24 +1995,121 @@ def main(palette_choice: str = "latveria") -> None:
                     console.print(Panel(stderr, title="stderr", border_style="red"))
                 console.print(f"[dim]Exited with code {returncode}[/dim]")
 
+            elif cmd == "/bg":
+                sub = arg1.lower()
+                if sub == "start" and len(parts) > 2:
+                    bg_cmd = user_input.split(maxsplit=2)[2].strip()
+                    if not agent_core.approve("bg_start", bg_cmd, palette):
+                        console.print("[dim]Background server start declined.[/dim]")
+                        continue
+                    ok, info = bg_manager.start(bg_cmd)
+                    if ok:
+                        console.print(f"[green]Started background server '{info}': `{bg_cmd}`[/green]")
+                    else:
+                        console.print(f"[red]{info}[/red]")
+                elif sub == "list":
+                    procs = bg_manager.list_processes()
+                    if not procs:
+                        console.print("[yellow]No background processes started in this session.[/yellow]")
+                    else:
+                        table = Table(title="Background Processes", border_style=palette["primary"], header_style="bold yellow")
+                        table.add_column("ID", style=palette["primary"])
+                        table.add_column("PID", style="cyan")
+                        table.add_column("Status", style="green")
+                        table.add_column("Uptime(s)", style="yellow")
+                        table.add_column("Command", style="white")
+                        for pr in procs:
+                            table.add_row(pr["id"], str(pr["pid"]), pr["status"], str(pr["elapsed"]), pr["command"])
+                        console.print(table)
+                elif sub == "logs" and arg2:
+                    console.print(Panel(bg_manager.get_logs(arg2), title=f"Logs: {arg2}", border_style=palette["primary"]))
+                elif sub == "stop":
+                    if arg2 == "all":
+                        bg_manager.stop_all()
+                        console.print("[green]Stopped all background processes.[/green]")
+                    elif arg2:
+                        ok, msg = bg_manager.stop(arg2)
+                        console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
+                    else:
+                        console.print("[red]Usage: /bg stop <id|all>[/red]")
+                else:
+                    console.print("[dim]Usage: /bg start <cmd> | /bg list | /bg logs <id> | /bg stop <id|all>[/dim]")
+
+            elif cmd == "/checkpoint":
+                msg_label = user_input[11:].strip() or "DOOM hackathon checkpoint"
+                ok_ws, snap_msg = snapshots.create_workspace_snapshot()
+                console.print(f"[{'green' if ok_ws else 'red'}]{snap_msg}[/{'green' if ok_ws else 'red'}]")
+                if (workspace_root / ".git").is_dir():
+                    if agent_core.approve("shell", f'git add -A && git commit -m "{msg_label}"', palette):
+                        runner.execute("git add -A")
+                        g_res = runner.execute(f'git commit -m "{msg_label}"')
+                        out = (g_res.get("stdout") or g_res.get("stderr") or "").strip()
+                        if out:
+                            console.print(Panel(out, title="Git Checkpoint", border_style=palette["primary"]))
+
+            elif cmd == "/sys":
+                if arg1.lower() == "ps":
+                    flt = user_input.split(maxsplit=2)[2].strip() if len(parts) > 2 else ""
+                    console.print(Panel(list_running_processes(flt), title="⚜ Active Processes ⚜", border_style=palette["primary"]))
+                else:
+                    info_text = (
+                        f"{format_system_metrics(workspace_root)}\n"
+                        f"Ollama Daemon: {'ACTIVE' if ollama_client.is_running(1.0) else 'OFFLINE'} | Model: {ollama_client.model_name} | BG Daemons: {len(bg_manager.list_processes())}"
+                    )
+                    console.print(Panel(info_text, title="⚜ LATVERIAN SYSTEM TELEMETRY ⚜", border_style=palette["primary"]))
+
+            elif cmd == "/build":
+                build_task = user_input[6:].strip()
+                if not build_task:
+                    console.print("[red]Usage: /build <task description>[/red]")
+                    continue
+                turn_start = len(messages)
+                try:
+                    last_assistant_response = run_autonomous_loop(
+                        user_task=build_task,
+                        messages=messages,
+                        ollama_client=ollama_client,
+                        runner=runner,
+                        context=context,
+                        snapshots=snapshots,
+                        token_mgr=token_mgr,
+                        palette=palette,
+                        agent_core=agent_core,
+                        status_tracker=status_tracker,
+                        toolkit=toolkit,
+                        mcp=mcp,
+                        store=store,
+                        task_id=active_task["id"],
+                        plugin_hooks=plugin_hooks,
+                    )
+                except KeyboardInterrupt:
+                    del messages[turn_start:]
+                    status_tracker.set_state("idle")
+                    console.print("\n[dim]Interrupted. That turn was discarded.[/dim]")
+
             elif cmd == "/plan":
                 task_description = user_input[5:].strip()
                 if not task_description:
                     console.print("[red]Usage: /plan <task description>[/red]")
                     continue
+                agent_core.select_model(f"plan {task_description}")
                 plan_prompt = get_planning_message(task_description)
-                messages.append({"role": "user", "content": plan_prompt})
-                console.print(f"[{palette['primary']}]Doom strategizes...[/{palette['primary']}]")
-                response_stream = ollama_client.stream_chat(messages)
-                collected = []
-                for chunk in response_stream:
-                    console.print(chunk, end="")
-                    collected.append(chunk)
-                console.print()
-                last_assistant_response = "".join(collected)
-                messages.append(
-                    {"role": "assistant", "content": last_assistant_response}
-                )
+                turn_start = len(messages)
+                try:
+                    messages.append({"role": "user", "content": plan_prompt})
+                    console.print(f"[{palette['primary']}]Doom strategizes...[/{palette['primary']}]")
+                    collected = []
+                    for chunk in ollama_client.stream_chat(messages):
+                        console.print(chunk, end="", markup=False, highlight=False)
+                        collected.append(chunk)
+                    console.print()
+                    last_assistant_response = "".join(collected)
+                    messages.append(
+                        {"role": "assistant", "content": last_assistant_response}
+                    )
+                except KeyboardInterrupt:
+                    del messages[turn_start:]
+                    console.print("\n[dim]Interrupted. That turn was discarded.[/dim]")
 
             elif cmd == "/review":
                 if not arg1:
@@ -1258,52 +2119,99 @@ def main(palette_choice: str = "latveria") -> None:
                 if not ok:
                     console.print(f"[red]{content}[/red]")
                     continue
+                agent_core.select_model(f"review analyze {arg1}")
                 review_prompt = get_review_message(arg1, content)
-                messages.append({"role": "user", "content": review_prompt})
-                console.print(
-                    f"[{palette['primary']}]Doom audits {arg1}...[/{palette['primary']}]"
-                )
-                response_stream = ollama_client.stream_chat(messages)
-                collected = []
-                for chunk in response_stream:
-                    console.print(chunk, end="")
-                    collected.append(chunk)
-                console.print()
-                last_assistant_response = "".join(collected)
-                messages.append(
-                    {"role": "assistant", "content": last_assistant_response}
-                )
+                turn_start = len(messages)
+                try:
+                    messages.append({"role": "user", "content": review_prompt})
+                    console.print(
+                        f"[{palette['primary']}]Doom audits {arg1}...[/{palette['primary']}]"
+                    )
+                    collected = []
+                    for chunk in ollama_client.stream_chat(messages):
+                        console.print(chunk, end="", markup=False, highlight=False)
+                        collected.append(chunk)
+                    console.print()
+                    last_assistant_response = "".join(collected)
+                    messages.append(
+                        {"role": "assistant", "content": last_assistant_response}
+                    )
+                except KeyboardInterrupt:
+                    del messages[turn_start:]
+                    console.print("\n[dim]Interrupted. That turn was discarded.[/dim]")
 
             elif cmd == "/fix":
+                last_err = runner.last_error
+                trace_text = ""
+                if last_err:
+                    trace_text = (
+                        f"Command: {last_err.get('command', '')} "
+                        f"(exit {last_err.get('returncode', '')})\n"
+                        f"STDOUT:\n{last_err.get('stdout', '')}\n"
+                        f"STDERR:\n{last_err.get('stderr', '')}"
+                    )
                 if not arg1:
-                    console.print("[red]Usage: /fix <filepath>[/red]")
+                    if not last_err:
+                        console.print("[red]Usage: /fix <filepath> (or run a command first)[/red]")
+                        continue
+                    fix_task = (
+                        "Diagnose and repair the last failed command:\n\n" + trace_text
+                    )
+                    turn_start = len(messages)
+                    try:
+                        last_assistant_response = run_autonomous_loop(
+                            user_task=fix_task,
+                            messages=messages,
+                            ollama_client=ollama_client,
+                            runner=runner,
+                            context=context,
+                            snapshots=snapshots,
+                            token_mgr=token_mgr,
+                            palette=palette,
+                            agent_core=agent_core,
+                            status_tracker=status_tracker,
+                            toolkit=toolkit,
+                            mcp=mcp,
+                            store=store,
+                            task_id=active_task["id"],
+                            plugin_hooks=plugin_hooks,
+                        )
+                    except KeyboardInterrupt:
+                        del messages[turn_start:]
+                        console.print("\n[dim]Interrupted. That turn was discarded.[/dim]")
                     continue
+
                 ok, content = safe_read_file(context, arg1)
                 if not ok:
                     console.print(f"[red]{content}[/red]")
                     continue
-                fix_prompt = get_fix_message(arg1, content, "")
-                messages.append({"role": "user", "content": fix_prompt})
-                console.print(
-                    f"[{palette['primary']}]Doom repairs"
-                    f" {arg1}...[/{palette['primary']}]"
-                )
-                response_stream = ollama_client.stream_chat(messages)
-                collected = []
-                for chunk in response_stream:
-                    console.print(chunk, end="")
-                    collected.append(chunk)
-                console.print()
-                last_assistant_response = "".join(collected)
-                messages.append(
-                    {"role": "assistant", "content": last_assistant_response}
-                )
+                agent_core.select_model(f"debug fix {arg1}")
+                fix_prompt = get_fix_message(arg1, content, trace_text)
+                turn_start = len(messages)
+                try:
+                    messages.append({"role": "user", "content": fix_prompt})
+                    console.print(
+                        f"[{palette['primary']}]Doom repairs {arg1}...[/{palette['primary']}]"
+                    )
+                    collected = []
+                    for chunk in ollama_client.stream_chat(messages):
+                        console.print(chunk, end="", markup=False, highlight=False)
+                        collected.append(chunk)
+                    console.print()
+                    last_assistant_response = "".join(collected)
+                    messages.append(
+                        {"role": "assistant", "content": last_assistant_response}
+                    )
+                except KeyboardInterrupt:
+                    del messages[turn_start:]
+                    console.print("\n[dim]Interrupted. That turn was discarded.[/dim]")
 
             elif cmd == "/research":
                 query = user_input[9:].strip()
                 if not query:
                     console.print("[red]Usage: /research <query>[/red]")
                     continue
+                agent_core.select_model(f"analyze research {query}")
                 search_fn = getattr(context, "search_codebase", None)
                 search_results = search_fn(query) if search_fn else []
                 formatted_snippets = [
@@ -1311,21 +2219,24 @@ def main(palette_choice: str = "latveria") -> None:
                     for r in search_results
                 ]
                 research_prompt = get_research_message(query, formatted_snippets)
-                messages.append({"role": "user", "content": research_prompt})
-                console.print(
-                    f"[{palette['primary']}]Doom investigates"
-                    f" '{query}'...[/{palette['primary']}]"
-                )
-                response_stream = ollama_client.stream_chat(messages)
-                collected = []
-                for chunk in response_stream:
-                    console.print(chunk, end="")
-                    collected.append(chunk)
-                console.print()
-                last_assistant_response = "".join(collected)
-                messages.append(
-                    {"role": "assistant", "content": last_assistant_response}
-                )
+                turn_start = len(messages)
+                try:
+                    messages.append({"role": "user", "content": research_prompt})
+                    console.print(
+                        f"[{palette['primary']}]Doom investigates '{query}'...[/{palette['primary']}]"
+                    )
+                    collected = []
+                    for chunk in ollama_client.stream_chat(messages):
+                        console.print(chunk, end="", markup=False, highlight=False)
+                        collected.append(chunk)
+                    console.print()
+                    last_assistant_response = "".join(collected)
+                    messages.append(
+                        {"role": "assistant", "content": last_assistant_response}
+                    )
+                except KeyboardInterrupt:
+                    del messages[turn_start:]
+                    console.print("\n[dim]Interrupted. That turn was discarded.[/dim]")
 
             elif cmd == "/subagent":
                 if arg1 == "list":
@@ -1377,6 +2288,9 @@ def main(palette_choice: str = "latveria") -> None:
                     else:
                         err_msg = loaded_messages if isinstance(loaded_messages, str) else f"Could not load session: {arg2}"
                         console.print(f"[red]{err_msg}[/red]")
+                elif arg1 == "fork" and arg2 and arg3:
+                    ok, msg = storage.fork_session(arg2, arg3)
+                    console.print(f"[{'green' if ok else 'red'}]{msg}[/{'green' if ok else 'red'}]")
                 elif arg1 == "list":
                     sessions = storage.list_sessions()
                     if not sessions:
@@ -1399,8 +2313,303 @@ def main(palette_choice: str = "latveria") -> None:
                 else:
                     console.print(
                         "[red]Usage: /session save <name> | /session load <name> |"
-                        " /session list[/red]"
+                        " /session fork <src> <dst> | /session list[/red]"
                     )
+
+            elif cmd == "/pwd":
+                console.print(f"[{palette['primary']}]Active Workspace:[/{palette['primary']}] {workspace_root}")
+
+            elif cmd in ("/cd", "/workspace"):
+                raw_dir = user_input[len(parts[0]):].strip()
+                if not raw_dir:
+                    console.print(f"[dim]Active workspace: {workspace_root}[/dim]")
+                    console.print(f"[dim]Usage: {cmd} <directory>[/dim]")
+                    continue
+                target_dir = Path(raw_dir).expanduser()
+                if not target_dir.is_absolute():
+                    target_dir = workspace_root / target_dir
+                if not target_dir.is_dir():
+                    console.print(f"[red]Directory not found: {target_dir}[/red]")
+                    continue
+                rebind_workspace(target_dir)
+                console.print(
+                    f"[{palette['primary']}]Workspace rebound to:[/{palette['primary']}] [bold white]{workspace_root}[/bold white]"
+                )
+
+            elif cmd == "/yolo":
+                enabled = agent_core.toggle_yolo()
+                state_txt = "[bold yellow]ENABLED[/bold yellow] (auto-approve active)" if enabled else "[green]DISABLED[/green] (approval policy active)"
+                console.print(f"YOLO Mode: {state_txt}")
+
+            elif cmd == "/btw":
+                question = user_input[4:].strip()
+                if not question:
+                    console.print("[red]Usage: /btw <side question>[/red]")
+                    continue
+                try:
+                    run_btw_turn(question, messages, ollama_client, palette, agent_core)
+                except KeyboardInterrupt:
+                    console.print("\n[dim]Side query interrupted.[/dim]")
+
+            elif cmd == "/web":
+                query = user_input[4:].strip()
+                if not query:
+                    web_ctx = DoomWebContext(
+                        store,
+                        ollama_client,
+                        agent_core,
+                        toolkit,
+                        status_tracker,
+                    )
+                    srv = start_web_server(web_ctx, host="127.0.0.1", port=web_port, open_browser=True, block=False)
+                    actual_port = srv.server_address[1]
+                    console.print(
+                        f"[{palette['accent']}]⚜ DOOM Web Console live at http://127.0.0.1:{actual_port} ⚜[/{palette['accent']}]"
+                    )
+                else:
+                    if not agent_core.approve("network", f"web_search: {query}", palette):
+                        console.print("[yellow]Web search declined by policy.[/yellow]")
+                        continue
+                    console.print(f"[{palette['primary']}]Searching web for '{query}'...[/{palette['primary']}]")
+                    res = web_search(query)
+                    console.print(Panel(res, title=f"Web Search: {query}", border_style=palette["primary"]))
+
+            elif cmd == "/github":
+                gh_args = user_input[7:].strip()
+                if not gh_args:
+                    console.print("[red]Usage: /github <gh args> (e.g., /github pr list)[/red]")
+                    continue
+                gh_cmd = f"gh {gh_args}"
+                if not agent_core.approve("shell", gh_cmd, palette):
+                    console.print("[yellow]GitHub command declined.[/yellow]")
+                    continue
+                res = runner.execute(gh_cmd)
+                if res.get("stdout"):
+                    console.print(Panel(res["stdout"], title=gh_cmd, border_style=palette["primary"]))
+                if res.get("stderr"):
+                    console.print(Panel(res["stderr"], title=f"Error: {gh_cmd}", border_style="red"))
+
+            elif cmd == "/skills":
+                if arg1 == "show" and arg2:
+                    found = next((s for s in skills if s.name == arg2), None)
+                    if not found:
+                        console.print(f"[red]Skill '{arg2}' not found.[/red]")
+                    else:
+                        console.print(Panel(found.instructions, title=f"⚜ Skill: {found.name} ⚜", border_style=palette["primary"]))
+                elif not skills:
+                    console.print("[yellow]No SKILL.md modules found in `.doom/skills/` or `.opencode/skills/`.[/yellow]")
+                else:
+                    table = Table(title="Discovered Skills", border_style=palette["primary"], header_style="bold yellow")
+                    table.add_column("Skill", style=palette["primary"])
+                    table.add_column("Summary", style="white")
+                    table.add_column("Path", style="dim white")
+                    for s in skills:
+                        first_line = (s.instructions.splitlines()[0] if s.instructions else "")[:70]
+                        table.add_row(s.name, first_line, str(s.path))
+                    console.print(table)
+                    console.print("[dim]Tip: run `/skills show <name>` to read full instructions.[/dim]")
+
+            elif cmd == "/plugins":
+                table = Table(title="Plugins & Custom Commands", border_style=palette["primary"], header_style="bold yellow")
+                table.add_column("Type", style="yellow")
+                table.add_column("Name / File", style=palette["primary"])
+                for p in plugins:
+                    table.add_row("Plugin", p.name)
+                for cname in sorted(custom_commands):
+                    table.add_row("Command", f"/{cname}")
+                if not plugins and not custom_commands:
+                    console.print("[yellow]No plugins or custom markdown commands found.[/yellow]")
+                else:
+                    console.print(table)
+
+            elif cmd == "/remember":
+                fact_text = user_input[len(parts[0]):].strip()
+                if not fact_text:
+                    console.print("[red]Usage: /remember <fact or preference to store>[/red]")
+                else:
+                    res = memory.remember(fact_text)
+                    console.print(f"[green]{res}[/green]")
+                    _maybe_speak("Inscribed into DOOM's memory.")
+
+            elif cmd == "/memory":
+                query_text = user_input[len(parts[0]):].strip()
+                console.print(
+                    Panel(
+                        memory.recall(query_text),
+                        title="⚜ DOOM PERSONAL MEMORY ⚜",
+                        border_style=palette["primary"],
+                    )
+                )
+
+            elif cmd == "/forget":
+                query_text = user_input[len(parts[0]):].strip()
+                if not query_text:
+                    console.print("[red]Usage: /forget <keyword or fact to remove>[/red]")
+                else:
+                    console.print(f"[yellow]{memory.forget(query_text)}[/yellow]")
+
+            elif cmd == "/briefing":
+                briefing_text = memory.generate_briefing(
+                    workspace_root,
+                    battery_text=get_battery_status(),
+                )
+                console.print(
+                    Panel(
+                        briefing_text,
+                        title="⚜ LATVERIAN STATUS BRIEFING ⚜",
+                        border_style=palette["accent"],
+                        padding=(1, 2),
+                    )
+                )
+                _maybe_speak(briefing_text)
+
+            elif cmd == "/screen":
+                question_text = user_input[len(parts[0]):].strip()
+                shot_dir = workspace_root / ".doom" / "screenshots"
+                if question_text:
+                    res = analyze_screen(
+                        question=question_text,
+                        ollama_client=ollama_client,
+                        screenshot_dir=shot_dir,
+                    )
+                    console.print(
+                        Panel(res, title="⚜ SCREEN INTELLIGENCE ⚜", border_style=palette["primary"])
+                    )
+                    _maybe_speak(res)
+                else:
+                    ok_s, payload = capture_screenshot(shot_dir)
+                    if ok_s:
+                        console.print(f"[green]Screenshot saved to `{payload}`[/green]")
+                    else:
+                        console.print(f"[red]Screenshot failed: {payload}[/red]")
+
+            elif cmd == "/media":
+                action_arg = arg1.lower() if arg1 else "play_pause"
+                alias_map = {"play": "play_pause", "pause": "play_pause", "volup": "up", "voldown": "down"}
+                res = media_control(alias_map.get(action_arg, action_arg))
+                console.print(f"[cyan]{res}[/cyan]")
+
+            elif cmd == "/speak":
+                mode_arg = arg1.lower() if arg1 else ""
+                if mode_arg == "status":
+                    console.print(
+                        f"[cyan]{voice.status()} | Replies: {'ON' if speak_replies else 'OFF'}[/cyan]"
+                    )
+                elif mode_arg == "test":
+                    sample = "All code bends to DOOM. Kneel before the sovereign might of Latveria."
+                    console.print(f"[{palette['accent']}]{sample}[/{palette['accent']}]")
+                    voice.speak(sample, block=False)
+                elif mode_arg in VOICE_PROFILES:
+                    _, prof_msg = voice.set_profile(mode_arg)
+                    speak_replies = True
+                    console.print(f"[green]{prof_msg} (TTS: ON)[/green]")
+                    voice.speak(f"DOOM vocal profile set to {mode_arg}. Attend my words.", block=False)
+                else:
+                    if mode_arg in {"on", "true", "enable"}:
+                        speak_replies = True
+                    elif mode_arg in {"off", "false", "disable"}:
+                        speak_replies = False
+                    else:
+                        speak_replies = not speak_replies
+                    if speak_replies:
+                        console.print(f"[green]DOOM voice replies (TTS): ON ({voice.profile})[/green]")
+                        voice.speak("DOOM speaks once more. All code bends to my will.", block=False)
+                    else:
+                        voice.stop()
+                        console.print("[yellow]DOOM voice replies (TTS): OFF[/yellow]")
+
+            elif cmd == "/voice":
+                sub_v = arg1.lower() if arg1 else ""
+                if sub_v == "test":
+                    sample = "All code bends to DOOM. Kneel before the sovereign might of Latveria."
+                    console.print(f"[{palette['accent']}]{sample}[/{palette['accent']}]")
+                    voice.speak(sample, block=False)
+                elif sub_v in VOICE_PROFILES:
+                    _, prof_msg = voice.set_profile(sub_v)
+                    speak_replies = True
+                    console.print(f"[green]{prof_msg} (TTS: ON)[/green]")
+                    voice.speak(f"DOOM speaks through the {sub_v} vocal matrix.", block=False)
+                elif not voice.is_stt_available():
+                    console.print("[red]Speech recognition unavailable on this system.[/red]")
+                elif sub_v == "talk":
+                    speak_replies = True
+                    console.print(
+                        Panel(
+                            "Listening for wake word ('Hey DOOM ...' or 'DOOM ...'). Say 'stop listening' or press Ctrl+C to return.",
+                            title="⚜ HANDS-FREE VOICE MODE ⚜",
+                            border_style=palette["accent"],
+                        )
+                    )
+                    _maybe_speak("Hands free mode engaged. Speak my name to command me.")
+                    try:
+                        while True:
+                            console.print("[dim]Listening...[/dim]")
+                            ok_h, heard = voice.listen_once(timeout=7.0)
+                            if not ok_h:
+                                continue
+                            console.print(f"[bold cyan]Heard:[/bold cyan] {heard}")
+                            if any(stop_w in heard.lower() for stop_w in ("stop listening", "exit voice", "quit voice")):
+                                console.print("[yellow]Exiting hands-free voice loop.[/yellow]")
+                                _maybe_speak("Returning to terminal text mode.")
+                                break
+                            woke, cmd_text = contains_wake_word(heard)
+                            if woke:
+                                if not cmd_text:
+                                    _maybe_speak("DOOM hears you. Issue your command.")
+                                    ok_c, cmd_text = voice.listen_once(timeout=8.0)
+                                    if not ok_c or not cmd_text:
+                                        continue
+                                    console.print(f"[bold cyan]Command:[/bold cyan] {cmd_text}")
+                                _handle_natural_turn(cmd_text)
+                    except KeyboardInterrupt:
+                        voice.stop()
+                        console.print("\n[dim]Exited hands-free voice loop.[/dim]")
+                else:
+                    console.print("[dim]Listening for one command (speak now)...[/dim]")
+                    ok_h, heard = voice.listen_once(timeout=8.0)
+                    if not ok_h:
+                        console.print(f"[yellow]{heard}[/yellow]")
+                    else:
+                        console.print(f"[bold cyan]Heard:[/bold cyan] {heard}")
+                        _, cmd_text = contains_wake_word(heard)
+                        _handle_natural_turn(cmd_text or heard)
+
+            elif cmd == "/achievements":
+                table = Table(title="Latverian Milestones", border_style=palette["primary"], header_style="bold yellow")
+                table.add_column("Milestone", style=palette["accent"])
+                table.add_column("Status", style="green")
+                table.add_column("Description", style="white")
+                for m in status_tracker.list_achievements():
+                    st = f"UNLOCKED ({m['unlocked_at']})" if m["unlocked_at"] else "LOCKED"
+                    table.add_row(m["title"], st, m["description"])
+                console.print(table)
+
+            elif cmd == "/agent":
+                if arg1 == "permission" and arg2 and arg3:
+                    try:
+                        agent_core.set_permission(arg2, arg3.lower())
+                        console.print(f"[green]Agent Core permission updated: {arg2} = {arg3.lower()}[/green]")
+                    except ValueError as exc:
+                        console.print(f"[red]{exc}[/red]")
+                else:
+                    console.print(Panel(agent_core.status(), title="⚜ DOOM AGENT CORE ⚜", border_style=palette["primary"]))
+                    console.print("[dim]Usage: /agent status | /agent permission <read|search|mcp|write|shell|network> <allow|ask|deny>[/dim]")
+
+            elif cmd == "/council":
+                council_prompt = user_input[len(parts[0]):].strip()
+                if not council_prompt:
+                    console.print("[red]Usage: /council <task or question>[/red]")
+                else:
+                    status_tracker.set_state("council")
+                    ws_ctx = get_workspace_tree_summary(context, max_files=15)
+                    council_result = agent_core.run_council(council_prompt, palette, research=ws_ctx)
+                    if council_result:
+                        messages.append({"role": "user", "content": "Convene the Latverian Council: " + council_prompt})
+                        messages.append({"role": "assistant", "content": council_result})
+                        last_assistant_response = council_result
+                        for title in status_tracker.record_council():
+                            console.print(f"[{palette['accent']}]⚜ Milestone Unlocked: {title} ⚜[/{palette['accent']}]")
+                    status_tracker.set_state("idle")
 
             elif cmd == "/model":
                 list_models_fn = getattr(
@@ -1419,15 +2628,24 @@ def main(palette_choice: str = "latveria") -> None:
                     for m in models:
                         table.add_row(m)
                     console.print(table)
+                elif arg1 == "auto":
+                    agent_core.config["model_mode"] = "auto"
+                    agent_core.save()
+                    console.print("[green]Automatic model routing enabled.[/green]")
                 elif arg1 == "set" and arg2:
+                    agent_core.config["model_mode"] = arg2
+                    agent_core.save()
                     ollama_client.model_name = arg2
+                    ctx_len = ollama_client.get_context_length(arg2)
+                    token_mgr.set_limits(ctx_len)
                     console.print(
                         f"[{palette['primary']}]Active model set to"
-                        f" [bold]{arg2}[/bold].[/{palette['primary']}]"
+                        f" [bold]{arg2}[/bold] (context budget: {ctx_len} tokens).[/{palette['primary']}]"
                     )
                 else:
                     console.print(f"[dim]Active model: {ollama_client.model_name}[/dim]")
-                    console.print("[dim]Usage: /model list | /model set <model_name>[/dim]")
+                    console.print(f"[dim]Model mode: {agent_core.config.get('model_mode', 'auto')}[/dim]")
+                    console.print("[dim]Usage: /model list | /model set <model_name> | /model auto[/dim]")
 
             elif cmd == "/theme":
                 themes = ["monokai", "dracula", "solarized-dark", "nord", "one-dark"]
@@ -1474,6 +2692,9 @@ def main(palette_choice: str = "latveria") -> None:
                             )
                         console.print(table)
                 elif arg1 == "call" and arg2:
+                    if not agent_core.approve("mcp", arg2, palette):
+                        console.print(f"[yellow]MCP call declined for {arg2}.[/yellow]")
+                        continue
                     try:
                         args_dict = json.loads(arg3) if arg3.strip() else {}
                         result_str = mcp.call_tool(arg2, args_dict)
@@ -1498,55 +2719,45 @@ def main(palette_choice: str = "latveria") -> None:
                     )
 
             else:
-                console.print(
-                    f"[red]Unknown command: {cmd}. Type `/help` for available"
-                    " commands.[/red]"
-                )
+                cmd_key = cmd.lstrip("/")
+                if cmd_key in custom_commands:
+                    extra = user_input[len(parts[0]):].strip()
+                    prompt_body = custom_commands[cmd_key]
+                    full_prompt = f"{prompt_body}\n\n{extra}".strip() if extra else prompt_body
+                    turn_start = len(messages)
+                    try:
+                        last_assistant_response = run_autonomous_loop(
+                            user_task=full_prompt,
+                            messages=messages,
+                            ollama_client=ollama_client,
+                            runner=runner,
+                            context=context,
+                            snapshots=snapshots,
+                            token_mgr=token_mgr,
+                            palette=palette,
+                            agent_core=agent_core,
+                            status_tracker=status_tracker,
+                            toolkit=toolkit,
+                            mcp=mcp,
+                            store=store,
+                            task_id=active_task["id"],
+                            plugin_hooks=plugin_hooks,
+                        )
+                    except KeyboardInterrupt:
+                        del messages[turn_start:]
+                        console.print("\n[dim]Interrupted. That turn was discarded.[/dim]")
+                else:
+                    console.print(
+                        f"[red]Unknown command: {cmd}. Type `/help` for available"
+                        " commands.[/red]"
+                    )
 
         else:
-            normalized_query = re.sub(r"[^\w\s]", "", user_input.strip().lower())
-            who_triggers = {
-                "who are you",
-                "who are u",
-                "who r u",
-                "who is doom",
-                "who are you doom",
-                "tell me who you are",
-            }
+            _handle_natural_turn(user_input)
 
-            if normalized_query in who_triggers:
-                p = palette["primary"]
-                m = palette["metal"]
-                a = palette["accent"]
-
-                console.print(
-                    Panel(
-                        f"[{m}]{DOOM_EASTER_EGG_SPEECH}[/{m}]",
-                        title=f"[{a}]⚜ THE MONARCH OF LATVERIA ⚜[/{a}]",
-                        border_style=p,
-                        padding=(1, 2),
-                    )
-                )
-
-                messages.append({"role": "user", "content": user_input})
-                messages.append(
-                    {"role": "assistant", "content": DOOM_EASTER_EGG_SPEECH}
-                )
-                last_assistant_response = DOOM_EASTER_EGG_SPEECH
-                continue
-
-            last_assistant_response = run_autonomous_loop(
-                user_task=user_input,
-                messages=messages,
-                ollama_client=ollama_client,
-                runner=runner,
-                context=context,
-                snapshots=snapshots,
-                token_mgr=token_mgr,
-                palette=palette,
-            )
-
+    bg_manager.stop_all()
     mcp.shutdown()
+    store.close()
 
 
 def cli_entry() -> None:
@@ -1567,10 +2778,44 @@ def cli_entry() -> None:
         default="latveria",
         help="Terminal window color theme (default: latveria)",
     )
+    parser.add_argument(
+        "--web",
+        action="store_true",
+        help="Launch DOOM's local Web Dashboard UI",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="Port for the local Web Dashboard (default: 8765)",
+    )
+    parser.add_argument(
+        "--exec",
+        dest="exec_task",
+        default=None,
+        help="Run a single task or command headlessly and exit",
+    )
+    parser.add_argument(
+        "--yolo",
+        action="store_true",
+        help="Enable auto-approve for edits and commands in this run",
+    )
+    parser.add_argument(
+        "--voice",
+        action="store_true",
+        help="Enable DOOM spoken voice replies (TTS) on startup",
+    )
     args = parser.parse_args()
 
     try:
-        main(palette_choice=args.palette)
+        main(
+            palette_choice=args.palette,
+            web_mode=args.web,
+            web_port=args.port,
+            exec_task=args.exec_task,
+            yolo_mode=args.yolo,
+            voice_mode=args.voice,
+        )
     except KeyboardInterrupt:
         console.print("\n[dim]Process terminated.[/dim]")
         sys.exit(0)

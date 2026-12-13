@@ -22,4 +22,4 @@ dependencies = [
 doom = "main:cli_entry"
 
 [tool.setuptools]
-py-modules = ["main", "context", "ollama_client", "prompts", "runner", "snapshots", "storage", "mcp_client"]
+py-modules = ["main", "context", "context_manager", "ollama_client", "prompts", "runner", "snapshots", "storage", "mcp_client", "agent_core", "doom_council", "tools", "extensions", "doom_status", "web_ui", "input_reader", "system_tools", "memory", "pc_control", "voice", "jarvis_intents"]

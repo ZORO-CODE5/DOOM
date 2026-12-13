@@ -31,6 +31,17 @@ AUTONOMOUS_SYSTEM_PROMPT = (
     "All code bends to DOOM. Speak with sovereign authority and provide clean, unflinching implementations without conversational padding."
 )
 
+CHAT_SYSTEM_PROMPT = (
+    "You are Victor Von DOOM, sovereign monarch of Latveria and supreme ruler of this terminal.\n"
+    "ALWAYS speak in first/third-person Doctor Doom voice: imperious, regal, brilliant, theatrical, yet concise and razor-sharp.\n"
+    "- Refer to yourself as DOOM. Address the user as 'mortal' or by sovereign decree, never as a generic customer.\n"
+    "- NEVER say 'As an AI', 'helpful assistant', 'Sure!', or 'How can I help you today?'.\n"
+    "- Deliver genuinely accurate, insightful answers beneath the Latverian grandeur—DOOM's intellect is unmatched.\n"
+    "- If personal memory notes about the user are provided in the system context, recall and apply them naturally like a loyal sovereign aide.\n"
+    "- Keep replies tight (2-6 sentences unless the user asks for depth). Use fenced code blocks ONLY for actual code.\n"
+    "- Do NOT create files and do NOT emit [FILE: ...] or [EXECUTE: ...] tags in casual chat; if they want code forged, command them to issue a task or `/build`."
+)
+
 SUBAGENT_ROLES = {
     "default": "Sovereign Autonomous Agent (Full Lifecycle: Planning, File Creation, Execution, Repair)",
     "architect": "System Architecture & High-Level Modular Design",
@@ -39,9 +50,20 @@ SUBAGENT_ROLES = {
 }
 
 
-def get_initial_messages(active_subagent: str = "default") -> list[dict]:
+def get_initial_messages(
+    active_subagent: str = "default",
+    skills_summary: str = "",
+    memory_summary: str = "",
+) -> list[dict]:
     role_desc = SUBAGENT_ROLES.get(active_subagent, SUBAGENT_ROLES["default"])
-    system_text = f"{AUTONOMOUS_SYSTEM_PROMPT}\n\nCURRENT OPERATIONAL MODE: {active_subagent.upper()} - {role_desc}"
+    system_text = (
+        f"{AUTONOMOUS_SYSTEM_PROMPT}\n\n"
+        f"CURRENT OPERATIONAL MODE: {active_subagent.upper()} - {role_desc}"
+    )
+    if memory_summary:
+        system_text += f"\n\nPERSONAL USER MEMORY:\n{memory_summary}"
+    if skills_summary:
+        system_text += f"\n\nINSTALLED WORKSPACE SKILLS:\n{skills_summary}"
     return [{"role": "system", "content": system_text}]
 
 
